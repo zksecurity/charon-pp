@@ -1,105 +1,43 @@
-<p><div style="text-align: center">
-<img src="static/Charon.jpg"
-     alt="Landscape with Charon crossing the Styx" title="Landscape with Charon crossing the Styx"
-     style=""/>
-<figcaption>
-Patinir, E., 1515-1524, <i>Landscape with Charon crossing the Styx</i> [Oil on wood].
-Museo del Prado, Madrid.
-<a href="https://en.wikipedia.org/wiki/Landscape_with_Charon_Crossing_the_Styx">Source</a>
-</figcaption>
-</div></p>
+# charon-pp
 
-# Charon
+`charon-pp` is zkSecurity's fork of [AeneasVerif/charon](https://github.com/AeneasVerif/charon), maintained for the formal soundness proof of Leap's Rust kernel (`leap-kernel`, in [zksecurity/leap](https://github.com/zksecurity/leap)).
 
-Charon (pronounced "Ka-ron") extracts the complete contents of a Rust crate (and its dependencies) into a JSON file:
+In Leap's verification pipeline, `charon-pp` extracts the `leap-kernel` crate from `rustc`'s MIR into LLBC (`.llbc`) for [zksecurity/aeneas-pp](https://github.com/zksecurity/aeneas-pp) to translate into Lean 4 and for Leap's opaque-source check. It also extracts drop-elaborated MIR (`--mir elaborated`) for Leap's automated guard-drop, staged-drop, and staging-lock boundary checks.
 
-```json
-{
-  "crate_name": "...",
-  "type_decls": [ ... ],
-  "fun_decls": [ ... ],
-  "global_decls": [ ... ],
-  "trait_decls": [ ... ],
-  "trait_impls": [ ... ],
-}
+## Relationship to upstream and Leap pins
+
+- **Upstream base of Leap changes:** `a58d159210b3a36fedeaba4437bda896a8b12f0d` (`charon 0.1.308`)
+- **Commit pinned by Leap:** `90d3f8dc4cce1bfc0be93af508ead6afee833492` (`charon 0.1.308`, branch `leap-kernel`, 5 commits over `a58d15921`, merged into `main` at `96017cc4be41cdf2eea9f10b42c38c47f7874353` over upstream `2bceb7c1162c76205ce5ad83349014980b4bf6ed`, `charon 0.1.311`)
+
+`zksecurity/aeneas-pp` pins `90d3f8dc4cce1bfc0be93af508ead6afee833492` in its `charon-pin` file. Leap's extraction driver (`kernel/verification/aeneas/translate.sh`) checks the 7-to-40-character revision prefix reported by `charon version` against that 40-character pin and refuses to run when the reported prefix does not match.
+
+## Changes over upstream
+
+The five commits in `a58d15921..90d3f8dc4` extend Charon's closure analysis and `--monomorphize-mut` partial monomorphization (along with updated test expectations) so `leap-kernel` code that passes `&mut`-capturing closures through generic helpers and iterators translates cleanly to LLBC:
+
+1. **Fixpoint closure lifetime mutability (`f514a0a1c`):** computes lifetime mutability for closure state structs to a fixpoint, including nested closures that capture other closures, so partial monomorphization treats them as infected when they capture `&mut` (`charon/src/transform/add_missing_info/compute_closure_lifetime_mutability.rs`, `charon/src/transform/mod.rs`).
+2. **Specializing generic helpers for `&mut`-capturing closures (`800fc95a2`):** under `--monomorphize-mut`, specializes generic helpers called with `&mut`-capturing closures by baking in concrete closure implementations and rewriting method calls on known implementations to direct calls (`charon/src/transform/normalize/partial_monomorphization.rs`, `charon/src/transform/normalize/skip_trait_refs_when_known.rs`).
+3. **Removing unmentioned trait methods (`de05ea156`):** prunes unmentioned methods from partially monomorphized trait declarations using the multi-target method reachability analysis, avoiding ill-typed methods such as `Iterator::copied` on specialized instantiations (`charon/src/transform/simplify_output/remove_unmentioned_methods.rs`, `charon/src/export/multi_target.rs`, `charon/src/transform/mod.rs`, `charon/src/transform/normalize/partial_monomorphization.rs`).
+4. **Recovering closure region requirements (`ab9a09c7b`):** queries `rustc`'s borrowck consumer API when borrow-checking a typeck root and attaches the recovered closure region requirements as region outlives predicates on the closure (`charon/src/bin/charon-driver/closure_requirements.rs`, `charon/src/bin/charon-driver/driver.rs`, `charon/src/bin/charon-driver/main.rs`, `charon/src/bin/charon-driver/hax/types/new/full_def.rs`).
+5. **Keeping `Fn`/`FnMut`/`FnOnce` generic (`90d3f8dc4`):** keeps the `Fn`, `FnMut`, and `FnOnce` traits generic everywhere instead of partially monomorphizing `Fn*` predicates (`charon/src/transform/normalize/partial_monomorphization.rs`).
+
+## Building and running with Leap
+
+To reproduce Leap's pinned extraction, check out commit `90d3f8dc4cce1bfc0be93af508ead6afee833492`. Charon drives `cargo` through `rustup` using the nightly toolchain it pins:
+
+```bash
+rustup toolchain install nightly-2026-09-17 -c rustc-dev -c llvm-tools -c rust-src -c miri
 ```
 
-The output contains the types, functions and traits of the crate and its dependencies, the
-simplified MIR bodies of functions, source information for each item, and other semantic information described below.
+Build the Rust binary (`bin/charon`) with `make build-charon-rust`, or build both the Rust binary and the OCaml bindings (`charon-ml`, required when building `aeneas-pp`) with `make` after installing OCaml dependencies (`opam install . --deps-only --with-test`). When building `zksecurity/aeneas-pp` from source, `make setup-charon` inside `aeneas-pp` clones and builds this fork at the commit listed in `charon-pin`.
 
-We are **open to contributions**! Please contact us so that we can coordinate ourselves, if you are
-willing to contribute. Discussions happen on [Zulip](https://aeneas-verif.zulipchat.com/).
+Leap's `kernel/verification/aeneas/translate.sh` invokes `charon` twice on `leap-kernel`:
 
-## Usage
+1. Whole-crate LLBC extraction for Aeneas and the opaque-source check (`check-opaque-sources.py`), with `--preset=aeneas --no-code-duplication --monomorphize-mut=except-types --rustc-arg=-Cdebug-assertions=no --rustc-arg=-Coverflow-checks=no` plus the `--include` and `--opaque` directives in `kernel/verification/aeneas/selection.txt`.
+2. Drop-elaborated MIR extraction with `--mir elaborated --rustc-arg=-Cdebug-assertions=no --rustc-arg=-Coverflow-checks=no` for Leap's guard-drop, staged-drop, and staging-lock checks (`check-guard-drops*`, `check-staged-drops*`, `check-staging-lock*`).
 
-Run `charon` inside the crate of interest, much like you would call `cargo build`. It will produce
-a `crate_name.llbc` file.
+See `kernel/verification/aeneas/REPRODUCE.md` in `zksecurity/leap` for the full extraction and verification recipe.
 
-The `charon-lib` crate can read this file and let you manipulate its contents. Parse the file using
-`serde_json::from_reader::<charon_lib::export::CrateData>(file)`. OCaml bindings are also available
-in the `charon-ml` folder.
+## Upstream documentation and license
 
-For more detailed usage instructions, see the [manual](https://aeneasverif.github.io/charon/manual/).
-
-## Why Charon?
-
-The output of Charon looks simple but constructing the relevant information is hard. The purpose of
-Charon is to centralize the efforts of extracting information from rustc internals and turning them
-into a uniform and usable shape. See the [documentation](./docs/what_charon_does_for_you.md) for an overview of what
-Charon has to do today.
-
-If you're writing a rustc driver, chances are you could use Charon instead. Charon is however geared
-towards semantic analyses; it likely won't help you for syntactic analyses like many lints.
-
-Charon is, in Greek mythology, an old man carrying the souls of the deceased accross the Styx,
-a river separating the world of the living from the world of the dead. In the present context,
-Charon allows us to cross the river of compiler internals to go from the world of Rust programs to
-the world of code analysis and verification.
-
-## Limitations
-
-Charon is beta software. It works quite well for a large number of crates, and the correctness of
-its translation is well-tested.
-That said, it is as of now poorly documented, has a number of open bugs, and a number of
-breaking changes in its API are planned. See the [limitations](./docs/limitations.md) for details.
-
-## Installation & Build
-
-If you use nix, you can directly run `nix run github:AeneasVerif/charon`. Otherwise, read on.
-
-You first need to install [`rustup`](https://www.rust-lang.org/tools/install) and uninstall any
-`rust` or `cargo` package previously installed in your system, e.g. via `brew`, as they sometimes
-conflict with `rustup`.
-
-As Charon is set up with cargo, rustup will automatically download and install the proper packages
-upon building the project. If you only want to build the Rust project (in `./charon`), run `make
-build-charon-rust` in the root directory. The resulting `charon` binary can be found in `bin/charon`,
-from where you can use it.
-
-If you also want to build the ML library (in `./charon-ml`), you will need to
-install OCaml and the proper dependencies.
-
-We suggest you to follow those [instructions](https://ocaml.org/docs/install.html),
-and install OPAM on the way (same instructions).
-
-For Charon-ML, we use **OCaml 4.14.0** (`opam switch create 4.14.0+options`) but any
-recent version will do. In particular, **OCaml 5** works.
-
-The dependencies can be installed with `opam install . --deps-only --with-test`.
-
-You can then run `make build-charon-ml` to build the ML library, or even simply
-`make` to build the whole project (Rust and OCaml). Finally, you can run the
-tests with `make test`.
-
-Alternatively, you can use Nix and do `nix develop` and all dependencies should be made available.
-
-## Documentation
-
-You can access the [Charon manual](https://aeneasverif.github.io/charon/manual/) and the
-[`charon-lib` Rust API documentation](https://aeneasverif.github.io/charon/charon_lib)
-online.
-
-You can also run `make doc` to generate the manual and API documentation locally. The manual is
-generated at `charon/target/doc/manual/index.html`. The API documentation is accessible from
-[`doc-rust.html`](./doc-rust.html) (for the Rust project) and
-[`doc-ml.html`](./doc-ml.html) (for the ML library).
+For general Charon documentation, see the upstream [Charon manual](https://aeneasverif.github.io/charon/manual/), the [`charon-lib` API documentation](https://aeneasverif.github.io/charon/charon_lib), and [AeneasVerif/charon](https://github.com/AeneasVerif/charon). Licensed under the Apache License, Version 2.0 ([LICENSE.md](LICENSE.md)).
